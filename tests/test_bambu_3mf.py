@@ -326,6 +326,25 @@ class TestBambu3mfCLI(unittest.TestCase):
         self.assertEqual(gc["effective"]["sparse_infill_pattern"], "crosshatch")
         self.assertIn("GCODE_RISKY_PART_NO_BRIM", {f["code"] for f in data["preflight"]})
 
+    def test_gcode_multi_slot_weight_sum(self) -> None:
+        gc_3mf = self.root / "multi_slot.gcode.3mf"
+        fake_gcode = (
+            "; model printing time: 3h 55m 0s; total estimated time: 4h 5m 41s\n"
+            "; total filament weight [g] : 27.56,25.03,29.81,19.59,19.47\n"
+            "; total layer number: 100\n"
+            "; CHANGE_LAYER\n; Z_HEIGHT: 0.2\n"
+        )
+        with zipfile.ZipFile(self.src, "r") as zin, zipfile.ZipFile(gc_3mf, "w", zipfile.ZIP_DEFLATED) as zout:
+            for item in zin.infolist():
+                zout.writestr(item, zin.read(item.filename))
+            zout.writestr("Metadata/plate_1.gcode", fake_gcode.encode("utf-8"))
+        res = self._run("inspect", str(gc_3mf), "--plate", "1", "--json")
+        data = json.loads(res.stdout)
+        gc = data["embedded_gcodes"][0]
+        self.assertEqual(gc["total_weight_g"], "121.46")
+        self.assertEqual(gc["total_weight_sum_g"], 121.46)
+        self.assertEqual(gc["total_weight_raw"], "27.56,25.03,29.81,19.59,19.47")
+
     def test_profile_flattening_and_heterogeneous_support_patch(self) -> None:
         # Build a 1-slot 3MF + synthetic profile inheritance/include tree
         one_slot = self.root / "one_slot.3mf"

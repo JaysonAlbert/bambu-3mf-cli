@@ -340,6 +340,26 @@ def _scan_paint_colors(zf: zipfile.ZipFile) -> Dict[str, Any]:
     }
 
 
+def _sum_weight_string(raw: str) -> Tuple[Optional[float], str]:
+    """Sum a comma-separated filament weight string (e.g. '27.56,25.03') into (total_float, '52.59')."""
+    cleaned = raw.strip()
+    if not cleaned:
+        return None, ""
+    vals: List[float] = []
+    for tok in cleaned.split(","):
+        tok = tok.strip()
+        if not tok:
+            continue
+        try:
+            vals.append(float(tok))
+        except ValueError:
+            continue
+    if not vals:
+        return None, cleaned
+    total = sum(vals)
+    return round(total, 2), f"{total:.2f}"
+
+
 def _parse_gcode_metrics(text: str) -> Dict[str, Any]:
     """Extract summary timing, weight, layers, tool changes, and key effective settings from G-code."""
     m_model_t = re.search(r";\s*model printing time:\s*([^;\n]+)", text)
@@ -347,6 +367,8 @@ def _parse_gcode_metrics(text: str) -> Dict[str, Any]:
     m_wt = re.search(r";\s*total filament weight \[g\]\s*:\s*([^\n]+)", text)
     m_layers = re.search(r";\s*total layer number:\s*([^\n]+)", text)
     m_flush = re.search(r";\s*filament used \[g\]\s*:\s*([^\n]+)", text)
+    raw_wt = m_wt.group(1).strip() if m_wt else ""
+    wt_sum, wt_str = _sum_weight_string(raw_wt) if raw_wt else (None, "")
     changes = len(re.findall(r"^\s*M620\s+S\d+", text, flags=re.M))
     if changes > 0:
         changes = max(0, changes - 1)
@@ -374,7 +396,9 @@ def _parse_gcode_metrics(text: str) -> Dict[str, Any]:
     return {
         "model_time": m_model_t.group(1).strip() if m_model_t else "",
         "total_time": m_total_t.group(1).strip() if m_total_t else "",
-        "total_weight_g": m_wt.group(1).strip() if m_wt else "",
+        "total_weight_g": wt_str,
+        "total_weight_sum_g": wt_sum,
+        "total_weight_raw": raw_wt,
         "filament_weights_raw": m_flush.group(1).strip() if m_flush else "",
         "layers": int(m_layers.group(1).strip()) if m_layers and m_layers.group(1).strip().isdigit() else None,
         "filament_changes": changes,
@@ -2012,10 +2036,15 @@ def cmd_slice_check(args: argparse.Namespace) -> int:
                 est_time = re.search(r";\s*total estimated time:\s*(.+)", text)
                 est_wt = re.search(r";\s*total filament weight \[g\]\s*:\s*(.+)", text)
                 changes = re.search(r";\s*total layer number:\s*(.+)", text)
+                wt_disp = ""
+                if est_wt:
+                    raw_wt = est_wt.group(1).strip()
+                    _, sum_wt = _sum_weight_string(raw_wt)
+                    wt_disp = f" | Weight={sum_wt}g ({raw_wt})" if "," in raw_wt else f" | Weight={sum_wt}g"
                 print(
                     f"  - {gc.name}: Brim={'YES' if has_brim else 'NO'}"
                     + (f" | Time={est_time.group(1).strip()}" if est_time else "")
-                    + (f" | Weight={est_wt.group(1).strip()}g" if est_wt else "")
+                    + wt_disp
                     + (f" | Layers={changes.group(1).strip()}" if changes else "")
                 )
                 eff = {}
@@ -2261,6 +2290,7 @@ def cmd_compare_slice(args: argparse.Namespace) -> int:
                 "exit_code": proc.returncode,
                 "time": "-",
                 "total_weight_g": "-",
+                "total_weight_raw": "",
                 "filament_weights": "-",
                 "changes": 0,
                 "flush_g": 0.0,
@@ -2268,6 +2298,7 @@ def cmd_compare_slice(args: argparse.Namespace) -> int:
                 "warning": "",
             }
             rj_path = s_out / "result.json"
+            fils: List[Dict[str, Any]] = []
             if rj_path.exists():
                 rj = json.loads(rj_path.read_text(encoding="utf-8", errors="replace"))
                 sp = next((p for p in rj.get("sliced_plates", []) if int(p.get("id", -1)) == plate_num), {})
@@ -2283,6 +2314,7 @@ def cmd_compare_slice(args: argparse.Namespace) -> int:
                 gm = _parse_gcode_metrics(gtxt)
                 row["time"] = gm["total_time"] or "-"
                 row["total_weight_g"] = gm["total_weight_g"] or "-"
+                row["total_weight_raw"] = gm["total_weight_raw"]
                 try:
                     geom = _analyze_plate_geometry(v3mf, plate_id=plate_num)
                     spat = _verify_gcode_spatial(gtxt, geom)
@@ -2292,6 +2324,8 @@ def cmd_compare_slice(args: argparse.Namespace) -> int:
                         row["risky_brim"] = f"{ok}/{len(risky)}"
                 except Exception:
                     pass
+            if row["total_weight_g"] == "-" and fils:
+                row["total_weight_g"] = f"{sum(float(f.get('total_used_g', 0)) for f in fils):.2f}"
             rows.append(row)
 
     if args.json:
