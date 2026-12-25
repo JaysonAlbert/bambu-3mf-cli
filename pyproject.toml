@@ -1,0 +1,37 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bambu-3mf-cli"
+version = "0.1.0"
+description = "Zero-dependency Python CLI & AI Agent Skill for inspecting, diffing, safely patching, merging, and CLI slice-checking Bambu Studio .3mf files (tuned for Bambu Lab P3C)."
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [{name = "JaysonAlbert"}]
+keywords = ["bambu", "bambu-studio", "3mf", "3d-printing", "slicer", "cli", "agent-skill", "p3c"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: End Users/Desktop",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Topic :: Utilities",
+]
+dependencies = []
+
+[project.optional-dependencies]
+preview = ["Pillow>=10.0"]
+
+[project.urls]
+Homepage = "https://github.com/JaysonAlbert/bambu-3mf-cli"
+Repository = "https://github.com/JaysonAlbert/bambu-3mf-cli"
+
+[project.scripts]
+bambu-3mf = "bambu_3mf:main"
+bambu-merge-plates = "merge_3mf_plates:main"
+
+[tool.setuptools]
+package-dir = {"" = "scripts"}
+py-modules = ["bambu_3mf", "merge_3mf_plates"]
