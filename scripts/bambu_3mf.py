@@ -9,10 +9,12 @@ Enforces P3C SOP guardrails from `../docs/slicing-sop-and-pitfalls.md`:
   - Real `--datadir` BambuStudio CLI slice verification (`slice-check`).
 
 Usage:
-  python3 bambu_3mf.py inspect path/to/model.3mf [--plate 1] [--json]
+  python3 bambu_3mf.py inspect path/to/model.3mf [--plate 1] [--geometry] [--json]
   python3 bambu_3mf.py diff old.3mf new.3mf [--all] [--json]
   python3 bambu_3mf.py extract path/to/model.3mf --out /tmp/preview [--plates] [--guides] [--all]
-  python3 bambu_3mf.py patch input.3mf -o output.3mf --infill crosshatch --aux-fan 0
+  python3 bambu_3mf.py patch input.3mf -o output.3mf --infill crosshatch --support-snug --support-interface-preset "Bambu PETG HF @BBL P3C"
+  python3 bambu_3mf.py build --template base.3mf --stl part.stl -o output.3mf
+  python3 bambu_3mf.py compare-slice input.3mf --plate 1 --variant "base:" --variant "crosshatch:--infill crosshatch"
   python3 bambu_3mf.py slice-check path/to/model.3mf [--plate 1]
 """
 
@@ -21,10 +23,13 @@ import json
 import math
 import os
 import re
+import shlex
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 import xml.etree.ElementTree as ET
 import zipfile
 from collections import Counter
@@ -95,6 +100,379 @@ DEFAULT_BAMBU_CLI_PATHS = [
     shutil.which("BambuStudio") or "",
     shutil.which("bambu-studio") or "",
 ]
+
+
+DEFAULT_BAMBU_PROFILES_ROOTS = [
+    r"C:\Program Files\Bambu Studio\resources\profiles\BBL\filament",
+    r"C:\Program Files (x86)\Bambu Studio\resources\profiles\BBL\filament",
+    "/Applications/BambuStudio.app/Contents/Resources/profiles/BBL/filament",
+]
+
+NON_FILAMENT_LIST_KEYS = {
+    "printable_area",
+    "bed_exclude_area",
+    "head_wrap_detect_zone",
+    "extruder_offset",
+    "nozzle_diameter",
+    "nozzle_type",
+    "wipe_tower_x",
+    "wipe_tower_y",
+    "print_compatible_printers",
+    "upward_compatible_machine",
+    "compatible_printers",
+    "outer_wall_speed",
+    "inner_wall_speed",
+    "sparse_infill_speed",
+    "initial_layer_speed",
+    "initial_layer_infill_speed",
+    "bridge_speed",
+    "different_settings_to_system",
+    "inherits_group",
+    "flush_volumes_matrix",
+    "filament_nozzle_map",
+    "filament_settings_id",
+    "filament_colour",
+    "filament_ids",
+    "filament_type",
+    "filament_vendor",
+    "filament_map",
+    "filament_volume_map",
+    "filament_multi_colour",
+}
+
+
+def _find_profiles_root(override: Optional[str] = None) -> Optional[Path]:
+    if override:
+        p = Path(override)
+        return p if p.is_dir() else None
+    for cand in DEFAULT_BAMBU_PROFILES_ROOTS:
+        p = Path(cand)
+        if p.is_dir():
+            return p
+    return None
+
+
+def _index_profile_files(profiles_root: Path) -> Dict[str, Path]:
+    idx: Dict[str, Path] = {}
+    for jp in profiles_root.rglob("*.json"):
+        idx.setdefault(jp.stem, jp)
+        try:
+            data = json.loads(jp.read_text(encoding="utf-8", errors="ignore"))
+            nm = data.get("name")
+            if isinstance(nm, str) and nm:
+                idx.setdefault(nm, jp)
+        except Exception:
+            pass
+    return idx
+
+
+def _flatten_filament_profile(preset_or_path: str, profiles_root: Optional[Path]) -> Tuple[str, Dict[str, Any]]:
+    """Flatten Bambu Studio filament JSON resolving `inherits` and `include` chains."""
+    cand_path = Path(preset_or_path)
+    idx: Dict[str, Path] = {}
+    if profiles_root is not None and profiles_root.is_dir():
+        idx = _index_profile_files(profiles_root)
+
+    if cand_path.is_file():
+        leaf_path = cand_path
+        if profiles_root is None:
+            idx = _index_profile_files(cand_path.parent)
+    else:
+        if preset_or_path not in idx:
+            raise FileNotFoundError(
+                f"Filament profile '{preset_or_path}' not found"
+                + (f" under {profiles_root}" if profiles_root else " (no profiles dir detected; pass --profiles-dir)")
+            )
+        leaf_path = idx[preset_or_path]
+
+    def _resolve(jp: Path, seen: set) -> Dict[str, Any]:
+        key = str(jp.resolve())
+        if key in seen:
+            return {}
+        seen.add(key)
+        raw = json.loads(jp.read_text(encoding="utf-8"))
+        merged: Dict[str, Any] = {}
+        parent_name = raw.get("inherits")
+        if isinstance(parent_name, str) and parent_name in idx:
+            merged.update(_resolve(idx[parent_name], seen))
+        for inc_name in _as_list(raw.get("include")):
+            if isinstance(inc_name, str) and inc_name in idx:
+                merged.update(_resolve(idx[inc_name], seen))
+        merged.update(raw)
+        return merged
+
+    flat = _resolve(leaf_path, set())
+    preset_name = str(flat.get("name") or leaf_path.stem)
+    return preset_name, flat
+
+
+def _append_filament_slot(
+    project: Dict[str, Any],
+    ms_root: ET.Element,
+    profile: Dict[str, Any],
+    preset_name: str,
+    colour: str = "#8A75D1",
+) -> int:
+    """Append a new filament slot to project_settings.config and model_settings.config plates."""
+    existing_ids = [str(x) for x in _as_list(project.get("filament_settings_id"))]
+    for i, sid in enumerate(existing_ids):
+        if sid == preset_name:
+            return i + 1
+
+    old_n = max(len(_as_list(project.get("filament_type"))), len(existing_ids), 1)
+    new_n = old_n + 1
+
+    # Explicit metadata keys
+    def _append_str(key: str, val: str) -> None:
+        arr = [str(x) for x in _as_list(project.get(key))]
+        while len(arr) < old_n:
+            arr.append(val)
+        arr.append(val)
+        project[key] = arr
+
+    _append_str("filament_settings_id", preset_name)
+    _append_str("filament_colour", colour)
+    _append_str("filament_multi_colour", colour)
+    setting_id = str(profile.get("setting_id") or "").split("_")[0]
+    _append_str("filament_ids", setting_id)
+    _append_str("filament_type", str(_idx(profile.get("filament_type"), 0, "PETG")))
+    _append_str("filament_vendor", str(_idx(profile.get("filament_vendor"), 0, "Bambu Lab")))
+    _append_str("filament_map", "1")
+    _append_str("filament_volume_map", "0")
+
+    # Expand flush_volumes_matrix: old_n^2 -> new_n^2
+    old_mat = [str(x) for x in _as_list(project.get("flush_volumes_matrix"))]
+    if len(old_mat) == old_n * old_n:
+        new_mat: List[str] = []
+        for r in range(new_n):
+            for c in range(new_n):
+                if r < old_n and c < old_n:
+                    new_mat.append(old_mat[r * old_n + c])
+                elif r == c:
+                    new_mat.append("0")
+                else:
+                    new_mat.append("650")
+        project["flush_volumes_matrix"] = new_mat
+
+    # Expand different_settings_to_system / inherits_group: insert "" before last (machine) entry
+    for meta_key in ("different_settings_to_system", "inherits_group"):
+        if isinstance(project.get(meta_key), list):
+            arr = [str(x) for x in project[meta_key]]
+            if len(arr) == old_n + 2:
+                arr.insert(old_n + 1, "")
+                project[meta_key] = arr
+
+    # Expand filament_nozzle_map conservatively if present
+    if isinstance(project.get("filament_nozzle_map"), list):
+        fnm = [str(x) for x in project["filament_nozzle_map"]]
+        if len(fnm) == old_n:
+            fnm.append("1")
+            project["filament_nozzle_map"] = fnm
+
+    # Expand remaining filament arrays (1*N, 2*N, 4*N, 8*N)
+    for k, v in list(project.items()):
+        if not isinstance(v, list) or k in NON_FILAMENT_LIST_KEYS:
+            continue
+        if k.startswith(("machine_", "overhang_")):
+            continue
+        ln = len(v)
+        pv = _as_list(profile.get(k)) if k in profile else []
+        if ln == old_n:
+            val = str(pv[0]) if pv else (str(v[-1]) if v else "")
+            v.append(val)
+        elif ln == 2 * old_n:
+            if len(pv) >= 2:
+                v.extend([str(pv[0]), str(pv[1])])
+            elif len(pv) == 1:
+                v.extend([str(pv[0]), str(pv[0])])
+            else:
+                v.extend([str(v[-2]), str(v[-1])])
+        elif ln == 4 * old_n:
+            if len(pv) >= 4:
+                v.extend([str(x) for x in pv[:4]])
+            else:
+                v.extend([str(x) for x in v[-4:]])
+        elif ln == 8 * old_n:
+            if len(pv) >= 8:
+                v.extend([str(x) for x in pv[:8]])
+            else:
+                v.extend([str(x) for x in v[-8:]])
+
+    # Sync plate filament_maps / filament_volume_maps in model_settings.config
+    for pl in ms_root.findall("plate"):
+        for m in pl.findall("metadata"):
+            mk = m.attrib.get("key")
+            if mk == "filament_maps":
+                parts = [p for p in (m.attrib.get("value") or "").split() if p]
+                while len(parts) < new_n:
+                    parts.append("1")
+                m.attrib["value"] = " ".join(parts)
+            elif mk == "filament_volume_maps":
+                parts = [p for p in (m.attrib.get("value") or "").split() if p]
+                while len(parts) < new_n:
+                    parts.append("0")
+                m.attrib["value"] = " ".join(parts)
+
+    return new_n
+
+
+def _scan_paint_colors(zf: zipfile.ZipFile) -> Dict[str, Any]:
+    """Scan per-triangle `paint_color` attributes across 3D model XML files."""
+    re_paint = re.compile(r'paint_color="([^"]+)"')
+    codes: Counter = Counter()
+    files_with_paint: List[str] = []
+    total = 0
+    for name in sorted(zf.namelist()):
+        if not (name == "3D/3dmodel.model" or (name.startswith("3D/Objects/") and name.endswith(".model"))):
+            continue
+        raw = zf.read(name).decode("utf-8", errors="ignore")
+        if "paint_color=" not in raw:
+            continue
+        matches = re_paint.findall(raw)
+        if matches:
+            files_with_paint.append(name)
+            total += len(matches)
+            codes.update(matches)
+    return {
+        "total_painted_triangles": total,
+        "paint_codes": dict(codes.most_common(16)),
+        "files_with_paint": files_with_paint,
+    }
+
+
+def _parse_gcode_metrics(text: str) -> Dict[str, Any]:
+    """Extract summary timing, weight, layers, tool changes, and key effective settings from G-code."""
+    m_model_t = re.search(r";\s*model printing time:\s*([^;\n]+)", text)
+    m_total_t = re.search(r";\s*total estimated time:\s*([^\n]+)", text)
+    m_wt = re.search(r";\s*total filament weight \[g\]\s*:\s*([^\n]+)", text)
+    m_layers = re.search(r";\s*total layer number:\s*([^\n]+)", text)
+    m_flush = re.search(r";\s*filament used \[g\]\s*:\s*([^\n]+)", text)
+    changes = len(re.findall(r"^\s*M620\s+S\d+", text, flags=re.M))
+    if changes > 0:
+        changes = max(0, changes - 1)
+    else:
+        changes = len(re.findall(r";\s*change filament", text, flags=re.I))
+
+    effective: Dict[str, str] = {}
+    for k in [
+        "sparse_infill_pattern",
+        "support_on_build_plate_only",
+        "support_type",
+        "support_style",
+        "support_interface_filament",
+        "support_top_z_distance",
+        "xy_hole_compensation",
+        "brim_type",
+        "curr_bed_type",
+        "nozzle_temperature",
+        "different_settings_to_system",
+    ]:
+        m = re.search(rf"^;\s*{k}\s*=\s*(.+)$", text, flags=re.M)
+        if m:
+            effective[k] = m.group(1).strip()
+
+    return {
+        "model_time": m_model_t.group(1).strip() if m_model_t else "",
+        "total_time": m_total_t.group(1).strip() if m_total_t else "",
+        "total_weight_g": m_wt.group(1).strip() if m_wt else "",
+        "filament_weights_raw": m_flush.group(1).strip() if m_flush else "",
+        "layers": int(m_layers.group(1).strip()) if m_layers and m_layers.group(1).strip().isdigit() else None,
+        "filament_changes": changes,
+        "has_brim": ("; FEATURE: Brim" in text or ";TYPE:Skirt/Brim" in text),
+        "effective": effective,
+    }
+
+
+def _inspect_embedded_gcodes(path: Path, zf: zipfile.ZipFile, plate_filter: Optional[int] = None) -> List[Dict[str, Any]]:
+    """Inspect embedded Metadata/plate_*.gcode files inside a .gcode.3mf archive."""
+    results: List[Dict[str, Any]] = []
+    for name in sorted(zf.namelist()):
+        m = re.match(r"^Metadata/plate_(\d+)\.gcode$", name)
+        if not m:
+            continue
+        pidx = int(m.group(1))
+        if plate_filter is not None and pidx != plate_filter:
+            continue
+        text = zf.read(name).decode("utf-8", errors="ignore")
+        metrics = _parse_gcode_metrics(text)
+        entry: Dict[str, Any] = {"plate": pidx, "entry": name, **metrics}
+        try:
+            geom = _analyze_plate_geometry(path, plate_id=pidx)
+            entry["spatial"] = _verify_gcode_spatial(text, geom)
+        except Exception as exc:
+            entry["spatial_error"] = str(exc)
+        results.append(entry)
+    return results
+
+
+def _load_stl(path: Path) -> Tuple[List[Tuple[float, float, float]], List[Tuple[int, int, int]]]:
+    """Load binary or ASCII STL using pure stdlib and deduplicate vertices."""
+    data = path.read_bytes()
+    is_binary = False
+    if len(data) >= 84:
+        tri_count = struct.unpack_from("<I", data, 80)[0]
+        if 84 + tri_count * 50 == len(data):
+            is_binary = True
+
+    vert_map: Dict[Tuple[float, float, float], int] = {}
+    verts: List[Tuple[float, float, float]] = []
+    tris: List[Tuple[int, int, int]] = []
+
+    def _add_v(x: float, y: float, z: float) -> int:
+        key = (round(x, 5), round(y, 5), round(z, 5))
+        idx = vert_map.get(key)
+        if idx is None:
+            idx = len(verts)
+            vert_map[key] = idx
+            verts.append((float(x), float(y), float(z)))
+        return idx
+
+    if is_binary:
+        tri_count = struct.unpack_from("<I", data, 80)[0]
+        offset = 84
+        for _ in range(tri_count):
+            # skip 12-byte normal
+            v0 = struct.unpack_from("<3f", data, offset + 12)
+            v1 = struct.unpack_from("<3f", data, offset + 24)
+            v2 = struct.unpack_from("<3f", data, offset + 36)
+            offset += 50
+            i0, i1, i2 = _add_v(*v0), _add_v(*v1), _add_v(*v2)
+            if i0 != i1 and i1 != i2 and i0 != i2:
+                tris.append((i0, i1, i2))
+    else:
+        text = data.decode("utf-8", errors="ignore")
+        tri_buf: List[int] = []
+        for line in text.splitlines():
+            s = line.strip()
+            if s.startswith("vertex "):
+                parts = s.split()
+                if len(parts) >= 4:
+                    tri_buf.append(_add_v(float(parts[1]), float(parts[2]), float(parts[3])))
+                    if len(tri_buf) == 3:
+                        if len(set(tri_buf)) == 3:
+                            tris.append((tri_buf[0], tri_buf[1], tri_buf[2]))
+                        tri_buf = []
+    if not verts or not tris:
+        raise ValueError(f"STL contains no valid triangles: {path}")
+    return verts, tris
+
+
+def _parse_stl_spec(spec: str) -> Tuple[Path, int]:
+    """Parse '<path.stl>[:<slot>]' safely on Windows drive letters."""
+    slot = 1
+    m = re.match(r"^(.*):(\d+)$", spec)
+    if m and Path(m.group(1)).suffix.lower() == ".stl":
+        return Path(m.group(1)), max(1, int(m.group(2)))
+    return Path(spec), slot
+
+
+def _parse_variant_spec(spec: str) -> Tuple[str, List[str]]:
+    if ":" not in spec:
+        raise ValueError(f"Invalid --variant '{spec}'. Expected '<name>:<patch flags>'.")
+    name, flag_str = spec.split(":", 1)
+    name = name.strip() or "variant"
+    flags = shlex.split(flag_str, posix=True) if flag_str.strip() else []
+    return name, flags
 
 
 def _default_bambu_datadir() -> str:
@@ -713,6 +1091,8 @@ def load_3mf_summary(path: Path) -> Dict[str, Any]:
         guides = sorted(
             n for n in names if n.startswith("Auxiliaries/") and not n.startswith("Auxiliaries/.thumbnails/")
         )
+        paint_summary = _scan_paint_colors(zf)
+        embedded_gcodes = _inspect_embedded_gcodes(path, zf, plate_filter=None)
 
     global_settings = {k: project.get(k) for k in CORE_PROJECT_KEYS if k in project}
     return {
@@ -724,6 +1104,8 @@ def load_3mf_summary(path: Path) -> Dict[str, Any]:
         "slice_info": slice_plates,
         "previews": previews,
         "auxiliaries": guides,
+        "paint_summary": paint_summary,
+        "embedded_gcodes": embedded_gcodes,
     }
 
 
@@ -918,6 +1300,31 @@ def run_preflight_checks(summary: Dict[str, Any], target_printer: str = "P3C") -
             }
         )
 
+    # 6. Per-triangle paint_color detection
+    paint = summary.get("paint_summary") or {}
+    if paint.get("total_painted_triangles", 0) > 0:
+        codes_str = ", ".join(list(paint.get("paint_codes", {}).keys())[:6])
+        findings.append(
+            {
+                "level": "INFO",
+                "code": "PAINTED_MULTICOLOR",
+                "message": f"检测到逐面涂色（paint_color）共 {paint['total_painted_triangles']} 个三角面（编码: {codes_str}）；请勿当作纯单色件走 By object，改网格时需注意保留涂色属性。",
+            }
+        )
+
+    # 7. Embedded .gcode.3mf risky-part Brim check
+    for gc in summary.get("embedded_gcodes") or []:
+        spat = gc.get("spatial") or {}
+        missing = [bp["part"] for bp in spat.get("brim_by_part", []) if bp.get("risk") and not bp.get("has_brim")]
+        if missing:
+            findings.append(
+                {
+                    "level": "WARN",
+                    "code": "GCODE_RISKY_PART_NO_BRIM",
+                    "message": f"内嵌 Plate {gc['plate']} G-code 中瘦高/小底面件缺少 Brim: {', '.join(missing)}（远程打印易倾倒炒面）。",
+                }
+            )
+
     return findings
 
 
@@ -935,6 +1342,9 @@ def cmd_inspect(args: argparse.Namespace) -> int:
         plates_filtered = [p for p in plates_filtered if str(p["id"]) == str(args.plate)]
 
     if args.json:
+        eg_filtered = summary.get("embedded_gcodes", [])
+        if args.plate is not None:
+            eg_filtered = [e for e in eg_filtered if e.get("plate") == args.plate]
         out: Dict[str, Any] = {
             "file": summary["file"],
             "global": summary["global"],
@@ -943,6 +1353,8 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             "slice_info": summary["slice_info"],
             "previews": summary["previews"],
             "auxiliaries": summary["auxiliaries"],
+            "paint_summary": summary.get("paint_summary", {}),
+            "embedded_gcodes": eg_filtered,
             "preflight": findings,
         }
         if geom is not None:
@@ -1031,6 +1443,33 @@ def cmd_inspect(args: argparse.Namespace) -> int:
             print(f"  最小 3D 包围盒 XY 间距: {geom['min_3d_xy_gap']['gap_mm']}mm ({geom['min_3d_xy_gap']['pair']})")
         if geom["min_base_xy_gap"]:
             print(f"  最小底面(Z<=0.5) XY 间距: {geom['min_base_xy_gap']['gap_mm']}mm ({geom['min_base_xy_gap']['pair']})")
+
+    paint = summary.get("paint_summary") or {}
+    if paint.get("total_painted_triangles", 0) > 0:
+        print(f"\n--- 逐面涂色 (paint_color) ---")
+        print(f"  共 {paint['total_painted_triangles']} 个涂色三角面 | 文件: {', '.join(paint['files_with_paint'])} | 编码: {paint['paint_codes']}")
+
+    eg_list = summary.get("embedded_gcodes") or []
+    if args.plate is not None:
+        eg_list = [e for e in eg_list if e.get("plate") == args.plate]
+    if eg_list:
+        print("\n--- 内嵌 G-code 飞前验真 (.gcode.3mf) ---")
+        for gc in eg_list:
+            print(
+                f"  Plate {gc['plate']} ({gc['entry']}): 耗时 {gc.get('total_time') or '-'} | "
+                f"重量 {gc.get('total_weight_g') or '-'}g | 层数 {gc.get('layers') or '-'} | "
+                f"换料 {gc.get('filament_changes', 0)} 次 | Brim={'YES' if gc.get('has_brim') else 'NO'}"
+            )
+            if gc.get("effective"):
+                print(f"    Effective: {json.dumps(gc['effective'], ensure_ascii=False)}")
+            spat = gc.get("spatial")
+            if spat:
+                for bp in spat.get("brim_by_part", []):
+                    rtag = " [RISK]" if bp.get("risk") else ""
+                    print(f"    Brim {bp['part']}: {'YES' if bp['has_brim'] else 'NO'} (nearby={bp['nearby_pts']}){rtag}")
+                for oname, sinfo in spat.get("support_by_object", {}).items():
+                    if sinfo["layers"]:
+                        print(f"    Support '{oname}': {sinfo['layers']} layers, Z=[{sinfo['z_min']}, {sinfo['z_max']}]mm")
 
     print(f"\n--- P3C 飞前检查（共 {len(findings)} 项提示）---")
     if not findings:
@@ -1281,6 +1720,39 @@ def cmd_patch(args: argparse.Namespace) -> int:
         if args.support_plate_only:
             project["support_on_build_plate_only"] = "1"
             global_modified.append("support_on_build_plate_only")
+        if args.support_snug:
+            project["enable_support"] = "1"
+            project["support_type"] = "normal(auto)"
+            project["support_style"] = "snug"
+            project["support_on_build_plate_only"] = "1"
+            global_modified.extend(["enable_support", "support_type", "support_style", "support_on_build_plate_only"])
+        if args.support_interface_preset:
+            proot = _find_profiles_root(args.profiles_dir)
+            preset_name, flat_prof = _flatten_filament_profile(args.support_interface_preset, proot)
+            slot_num = _append_filament_slot(
+                project, ms_root, flat_prof, preset_name, colour=args.support_interface_color
+            )
+            project["enable_support"] = "1"
+            project["support_filament"] = "0"
+            project["support_interface_filament"] = str(slot_num)
+            project["support_top_z_distance"] = "0"
+            project["support_interface_top_layers"] = str(args.support_interface_layers if args.support_interface_layers is not None else 3)
+            project["support_interface_spacing"] = "0"
+            project["support_interface_pattern"] = "rectilinear_interlaced"
+            project["independent_support_layer_height"] = "0"
+            project["enable_prime_tower"] = "1"
+            global_modified.extend([
+                "enable_support",
+                "support_filament",
+                "support_interface_filament",
+                "support_top_z_distance",
+                "support_interface_top_layers",
+                "support_interface_spacing",
+                "support_interface_pattern",
+                "independent_support_layer_height",
+                "enable_prime_tower",
+            ])
+            obj_changes.append(f"support interface slot {slot_num} = {preset_name}")
         if args.xy_hole is not None:
             project["xy_hole_compensation"] = f"{args.xy_hole:g}"
             global_modified.append("xy_hole_compensation")
@@ -1573,6 +2045,270 @@ def cmd_slice_check(args: argparse.Namespace) -> int:
             tmp_ctx.cleanup()
 
 
+def cmd_build(args: argparse.Namespace) -> int:
+    """Build a ready-to-slice Bambu Studio .3mf by injecting STLs into a template .3mf."""
+    tpl_path = Path(args.template).resolve()
+    out_path = Path(args.output).resolve()
+    if not tpl_path.is_file():
+        print(f"Error: template .3mf not found: {tpl_path}", file=sys.stderr)
+        return 2
+
+    specs = [_parse_stl_spec(s) for s in args.stl]
+    bed_size = float(args.bed_size)
+    margin = float(args.margin)
+    gap = float(args.gap)
+
+    ET.register_namespace("", NS_CORE)
+    ET.register_namespace("p", NS_PROD)
+    ET.register_namespace("BambuStudio", NS_BBL)
+
+    # Load STLs, center XY around (0,0) and Z around 0 so item tz = H/2 seats min_z at 0.000
+    loaded = []
+    for stl_path, slot in specs:
+        if not stl_path.is_file():
+            print(f"Error: STL not found: {stl_path}", file=sys.stderr)
+            return 2
+        verts, tris = _load_stl(stl_path)
+        xs = [v[0] for v in verts]
+        ys = [v[1] for v in verts]
+        zs = [v[2] for v in verts]
+        cx, cy, cz = (min(xs) + max(xs)) / 2.0, (min(ys) + max(ys)) / 2.0, (min(zs) + max(zs)) / 2.0
+        w, d, h = max(xs) - min(xs), max(ys) - min(ys), max(zs) - min(zs)
+        centered = [(v[0] - cx, v[1] - cy, v[2] - cz) for v in verts]
+        loaded.append({"name": stl_path.stem, "slot": slot, "verts": centered, "tris": tris, "w": w, "d": d, "h": h})
+
+    # Simple shelf packing inside [margin, bed_size - margin]
+    cur_x = margin
+    cur_y = margin
+    row_d = 0.0
+    for it in loaded:
+        if cur_x + it["w"] > bed_size - margin + 1e-6 and cur_x > margin:
+            cur_x = margin
+            cur_y += row_d + gap
+            row_d = 0.0
+        if cur_y + it["d"] > bed_size - margin + 1e-6 or it["w"] > bed_size - 2 * margin + 1e-6:
+            print(f"Error: part '{it['name']}' ({it['w']:.1f}x{it['d']:.1f}mm) does not fit on {bed_size:.0f}mm bed.", file=sys.stderr)
+            return 2
+        it["tx"] = cur_x + it["w"] / 2.0
+        it["ty"] = cur_y + it["d"] / 2.0
+        it["tz"] = it["h"] / 2.0
+        cur_x += it["w"] + gap
+        row_d = max(row_d, it["d"])
+
+    # Build 3D/Objects/object_1.model (mesh IDs: 1, 3, 5, ...)
+    obj_root = ET.Element(f"{{{NS_CORE}}}model", {"unit": "millimeter", "xml:lang": "en-US"})
+    obj_res = ET.SubElement(obj_root, f"{{{NS_CORE}}}resources")
+
+    m3d_root = ET.Element(f"{{{NS_CORE}}}model", {"unit": "millimeter", "xml:lang": "en-US"})
+    md_app = ET.SubElement(m3d_root, f"{{{NS_CORE}}}metadata", {"name": "Application"})
+    md_app.text = "BambuStudio-02.09.02.65"
+    md_ver = ET.SubElement(m3d_root, f"{{{NS_CORE}}}metadata", {"name": "BambuStudio:3mfVersion"})
+    md_ver.text = "1"
+    m3d_res = ET.SubElement(m3d_root, f"{{{NS_CORE}}}resources")
+    m3d_build = ET.SubElement(m3d_root, f"{{{NS_CORE}}}build", {f"{{{NS_PROD}}}UUID": str(uuid.uuid4())})
+
+    ms_root = ET.Element("config")
+    plate_el = ET.SubElement(ms_root, "plate")
+    _set_xml_metadata(plate_el, "plater_id", "1")
+    _set_xml_metadata(plate_el, "plater_name", "")
+    _set_xml_metadata(plate_el, "locked", "false")
+    _set_xml_metadata(plate_el, "filament_map_mode", "Auto For Match")
+
+    max_slot = max(it["slot"] for it in loaded)
+    with zipfile.ZipFile(tpl_path, "r") as ztpl:
+        tpl_names = set(ztpl.namelist())
+        project = json.loads(ztpl.read("Metadata/project_settings.config").decode("utf-8"))
+        tpl_fil_n = max(len(_as_list(project.get("filament_type"))), 1)
+        fil_n = max(tpl_fil_n, max_slot)
+        _set_xml_metadata(plate_el, "filament_maps", " ".join(["1"] * fil_n))
+        _set_xml_metadata(plate_el, "filament_volume_maps", " ".join(["0"] * fil_n))
+
+        content_types = ztpl.read("[Content_Types].xml") if "[Content_Types].xml" in tpl_names else (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+            b'<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+            b'<Default Extension="model" ContentType="application/vnd.ms-package.3dmanufacturing-3dmodel+xml"/>'
+            b'<Default Extension="config" ContentType="text/xml"/>'
+            b'</Types>'
+        )
+        root_rels = ztpl.read("_rels/.rels") if "_rels/.rels" in tpl_names else (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Target="/3D/3dmodel.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+            b'</Relationships>'
+        )
+        model_rels = (
+            b'<?xml version="1.0" encoding="UTF-8"?>\n'
+            b'<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+            b'<Relationship Target="/3D/Objects/object_1.model" Id="rel-1" Type="http://schemas.microsoft.com/3dmanufacturing/2013/01/3dmodel"/>'
+            b'</Relationships>'
+        )
+
+    global_modified: List[str] = []
+    if args.infill:
+        project["sparse_infill_pattern"] = args.infill
+        global_modified.append("sparse_infill_pattern")
+    if args.support_plate_only:
+        project["support_on_build_plate_only"] = "1"
+        global_modified.append("support_on_build_plate_only")
+    if args.xy_hole is not None:
+        project["xy_hole_compensation"] = f"{args.xy_hole:g}"
+        global_modified.append("xy_hole_compensation")
+    if global_modified:
+        _register_diff_to_system(project, global_modified)
+
+    for idx, it in enumerate(loaded, start=1):
+        mesh_id = str(idx * 2 - 1)
+        obj_id = str(idx * 2)
+
+        m_obj = ET.SubElement(obj_res, f"{{{NS_CORE}}}object", {"id": mesh_id, "type": "model"})
+        mesh_el = ET.SubElement(m_obj, f"{{{NS_CORE}}}mesh")
+        verts_el = ET.SubElement(mesh_el, f"{{{NS_CORE}}}vertices")
+        for vx, vy, vz in it["verts"]:
+            ET.SubElement(verts_el, f"{{{NS_CORE}}}vertex", {"x": f"{vx:.5f}", "y": f"{vy:.5f}", "z": f"{vz:.5f}"})
+        tris_el = ET.SubElement(mesh_el, f"{{{NS_CORE}}}triangles")
+        for a, b, c in it["tris"]:
+            ET.SubElement(tris_el, f"{{{NS_CORE}}}triangle", {"v1": str(a), "v2": str(b), "v3": str(c)})
+
+        r_obj = ET.SubElement(m3d_res, f"{{{NS_CORE}}}object", {"id": obj_id, f"{{{NS_PROD}}}UUID": str(uuid.uuid4()), "type": "model"})
+        comps_el = ET.SubElement(r_obj, f"{{{NS_CORE}}}components")
+        ET.SubElement(
+            comps_el,
+            f"{{{NS_CORE}}}component",
+            {
+                f"{{{NS_PROD}}}path": "/3D/Objects/object_1.model",
+                "objectid": mesh_id,
+                f"{{{NS_PROD}}}UUID": str(uuid.uuid4()),
+                "transform": "1 0 0 0 1 0 0 0 1 0 0 0",
+            },
+        )
+        ET.SubElement(
+            m3d_build,
+            f"{{{NS_CORE}}}item",
+            {
+                "objectid": obj_id,
+                f"{{{NS_PROD}}}UUID": str(uuid.uuid4()),
+                "transform": f"1 0 0 0 1 0 0 0 1 {it['tx']:.6g} {it['ty']:.6g} {it['tz']:.6g}",
+                "printable": "1",
+            },
+        )
+
+        ms_obj = ET.SubElement(ms_root, "object", {"id": obj_id})
+        _set_xml_metadata(ms_obj, "name", it["name"])
+        _set_xml_metadata(ms_obj, "extruder", str(it["slot"]))
+        pt_el = ET.SubElement(ms_obj, "part", {"id": mesh_id, "subtype": "normal_part", "uuid": str(uuid.uuid4())})
+        _set_xml_metadata(pt_el, "name", it["name"])
+        _set_xml_metadata(pt_el, "extruder", str(it["slot"]))
+        _set_xml_metadata(pt_el, "matrix", "1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1")
+
+        inst_el = ET.SubElement(plate_el, "model_instance")
+        _set_xml_metadata(inst_el, "object_id", obj_id)
+        _set_xml_metadata(inst_el, "instance_id", "0")
+        _set_xml_metadata(inst_el, "identify_id", str(100 + idx))
+
+    out_path.parent.mkdir(parents=True, exist_ok=True)
+    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED) as zout:
+        zout.writestr("[Content_Types].xml", content_types)
+        zout.writestr("_rels/.rels", root_rels)
+        zout.writestr("3D/_rels/3dmodel.model.rels", model_rels)
+        zout.writestr("3D/Objects/object_1.model", ET.tostring(obj_root, encoding="utf-8", xml_declaration=True))
+        zout.writestr("3D/3dmodel.model", ET.tostring(m3d_root, encoding="utf-8", xml_declaration=True))
+        zout.writestr("Metadata/model_settings.config", ET.tostring(ms_root, encoding="utf-8", xml_declaration=True))
+        zout.writestr("Metadata/project_settings.config", json.dumps(project, indent=4, ensure_ascii=False).encode("utf-8"))
+
+    print(f"✅ Built .3mf ({len(loaded)} object(s)) -> {out_path}")
+    for it in loaded:
+        print(f"  - {it['name']}: {it['w']:.1f}x{it['d']:.1f}x{it['h']:.1f}mm | slot={it['slot']} | pos=({it['tx']:.1f}, {it['ty']:.1f}, {it['tz']:.1f})")
+    return 0
+
+
+def cmd_compare_slice(args: argparse.Namespace) -> int:
+    """Run A/B headless Bambu Studio CLI slices across patch variants and print a comparison table."""
+    cli = args.bambu_cli or _find_bambu_cli()
+    if not cli:
+        print("Error: BambuStudio CLI not found. Pass --bambu-cli /path/to/BambuStudio.", file=sys.stderr)
+        return 2
+
+    src = Path(args.file).resolve()
+    datadir = args.datadir or _default_bambu_datadir()
+    plate_num = int(args.plate)
+    variants = [_parse_variant_spec(s) for s in args.variant]
+
+    rows: List[Dict[str, Any]] = []
+    with tempfile.TemporaryDirectory(prefix="bambu_compare_slice_") as td:
+        troot = Path(td)
+        for vname, vflags in variants:
+            vdir = troot / re.sub(r"[^A-Za-z0-9_-]+", "_", vname)
+            vdir.mkdir(parents=True, exist_ok=True)
+            v3mf = src
+            if vflags:
+                v3mf = vdir / f"{vname}.3mf"
+                patch_argv = ["patch", str(src), "-o", str(v3mf), *vflags]
+                if args.profiles_dir and "--profiles-dir" not in vflags:
+                    patch_argv.extend(["--profiles-dir", args.profiles_dir])
+                pargs = build_parser().parse_args(patch_argv)
+                rc_p = cmd_patch(pargs)
+                if rc_p != 0:
+                    rows.append({"variant": vname, "exit_code": rc_p, "error": "patch failed"})
+                    continue
+
+            s_out = vdir / "slice"
+            s_out.mkdir(parents=True, exist_ok=True)
+            cmd = [cli, "--datadir", datadir, "--slice", str(plate_num), "--outputdir", str(s_out), str(v3mf)]
+            proc = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=args.timeout)
+            row: Dict[str, Any] = {
+                "variant": vname,
+                "exit_code": proc.returncode,
+                "time": "-",
+                "total_weight_g": "-",
+                "filament_weights": "-",
+                "changes": 0,
+                "flush_g": 0.0,
+                "risky_brim": "-",
+                "warning": "",
+            }
+            rj_path = s_out / "result.json"
+            if rj_path.exists():
+                rj = json.loads(rj_path.read_text(encoding="utf-8", errors="replace"))
+                sp = next((p for p in rj.get("sliced_plates", []) if int(p.get("id", -1)) == plate_num), {})
+                row["changes"] = sp.get("filament_change_times", 0)
+                row["warning"] = sp.get("warning_message", "")
+                fils = sp.get("filaments", [])
+                if fils:
+                    row["filament_weights"] = ", ".join(f"S{f.get('id')}:{float(f.get('total_used_g', 0)):.2f}g" for f in fils)
+                    row["flush_g"] = round(sum(max(0.0, float(f.get("total_used_g", 0)) - float(f.get("main_used_g", 0))) for f in fils), 2)
+            gc_path = s_out / f"plate_{plate_num}.gcode"
+            if gc_path.exists():
+                gtxt = gc_path.read_text(encoding="utf-8", errors="ignore")
+                gm = _parse_gcode_metrics(gtxt)
+                row["time"] = gm["total_time"] or "-"
+                row["total_weight_g"] = gm["total_weight_g"] or "-"
+                try:
+                    geom = _analyze_plate_geometry(v3mf, plate_id=plate_num)
+                    spat = _verify_gcode_spatial(gtxt, geom)
+                    risky = [bp for bp in spat["brim_by_part"] if bp["risk"]]
+                    if risky:
+                        ok = sum(1 for bp in risky if bp["has_brim"])
+                        row["risky_brim"] = f"{ok}/{len(risky)}"
+                except Exception:
+                    pass
+            rows.append(row)
+
+    if args.json:
+        print(json.dumps({"file": str(src), "plate": plate_num, "variants": rows}, ensure_ascii=False, indent=2))
+        return 0
+
+    print("\n| Variant | Exit | Time | Total Weight | Per-Slot | Changes | Flush≈ | Risky Brim | Warning |")
+    print("| :--- | :---: | :---: | :---: | :--- | :---: | :---: | :---: | :--- |")
+    for r in rows:
+        print(
+            f"| `{r['variant']}` | {r['exit_code']} | {r.get('time','-')} | {r.get('total_weight_g','-')}g "
+            f"| {r.get('filament_weights','-')} | {r.get('changes',0)} | {r.get('flush_g',0)}g "
+            f"| {r.get('risky_brim','-')} | {r.get('warning','') or '-'} |"
+        )
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="bambu_3mf.py",
@@ -1618,6 +2354,10 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--support-top-z", type=float, default=None, help="Set support_top_z_distance in mm")
     sp.add_argument("--support-interface-layers", type=int, default=None, help="Set support_interface_top_layers (e.g. 2 or 3)")
     sp.add_argument("--support-interface-spacing", type=float, default=None, help="Set support_interface_spacing in mm (e.g. 0 or 0.2)")
+    sp.add_argument("--support-snug", action="store_true", help="Set Normal (auto) + Snug + On build plate only support")
+    sp.add_argument("--support-interface-preset", default=None, help="Flatten Bambu filament profile (e.g. 'Bambu PETG HF @BBL P3C') & enable 0mm heterogeneous support interface")
+    sp.add_argument("--support-interface-color", default="#8A75D1", help="Hex color for added support interface slot (default: #8A75D1)")
+    sp.add_argument("--profiles-dir", default=None, help="Override Bambu Studio filament profiles directory")
     sp.add_argument("--wall-generator", choices=["classic", "arachne"], default=None, help="Set global wall_generator")
     sp.add_argument("--aux-fan", type=int, default=None, help="Set additional_cooling_fan_speed (0-100)")
     sp.add_argument("--nozzle-temp", type=int, default=None, help="Set nozzle_temperature in C (uses --slot if given)")
@@ -1639,6 +2379,29 @@ def build_parser() -> argparse.ArgumentParser:
     sp.add_argument("--keep-out", default=None, help="Keep generated gcode/outputs in this directory")
     sp.add_argument("--timeout", type=int, default=180, help="CLI timeout seconds (default: 180)")
     sp.set_defaults(func=cmd_slice_check)
+
+    sp = sub.add_parser("build", help="Inject STL mesh(es) into a Bambu template .3mf to create a ready-to-slice project")
+    sp.add_argument("--template", required=True, help="Base Bambu Studio template .3mf path")
+    sp.add_argument("--stl", action="append", required=True, help="STL file path, optional ':slot' suffix (repeatable)")
+    sp.add_argument("-o", "--output", required=True, help="Output .3mf path")
+    sp.add_argument("--gap", type=float, default=12.0, help="Minimum XY spacing between placed parts in mm (default: 12)")
+    sp.add_argument("--margin", type=float, default=16.0, help="Bed edge margin in mm (default: 16)")
+    sp.add_argument("--bed-size", type=float, default=256.0, help="Bed width/depth in mm (default: 256)")
+    sp.add_argument("--infill", default=None, help="Override sparse_infill_pattern (e.g. crosshatch)")
+    sp.add_argument("--support-plate-only", action="store_true", help="Set support_on_build_plate_only=1")
+    sp.add_argument("--xy-hole", type=float, default=None, help="Set xy_hole_compensation in mm")
+    sp.set_defaults(func=cmd_build)
+
+    sp = sub.add_parser("compare-slice", help="Run A/B headless Bambu Studio CLI slices across patch variants")
+    sp.add_argument("file", help="Source .3mf file")
+    sp.add_argument("--plate", type=int, default=1, help="Plate index (default: 1)")
+    sp.add_argument("--variant", action="append", required=True, help="Variant spec '<name>:<patch flags>' (repeatable)")
+    sp.add_argument("--datadir", default=None, help="BambuStudio preset datadir (auto-detects Windows/macOS)")
+    sp.add_argument("--bambu-cli", default=None, help="Explicit path to BambuStudio executable")
+    sp.add_argument("--profiles-dir", default=None, help="Override Bambu Studio filament profiles directory")
+    sp.add_argument("--timeout", type=int, default=180, help="CLI timeout seconds per variant (default: 180)")
+    sp.add_argument("--json", action="store_true", help="Output JSON")
+    sp.set_defaults(func=cmd_compare_slice)
 
     return p
 

@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bambu-3mf-cli"
-version = "0.1.0"
+version = "0.2.0"
 description = "Zero-dependency Python CLI & AI Agent Skill for inspecting, diffing, safely patching, merging, and CLI slice-checking Bambu Studio .3mf files (tuned for Bambu Lab P3C)."
 readme = "README.md"
 license = {text = "MIT"}

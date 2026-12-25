@@ -33,6 +33,7 @@ python3 scripts/bambu_3mf.py inspect "<path/to/file.3mf>" --plate 1 --geometry -
 - PLA 槽位是否残留 PETG 高温（>235°C / 热床 >65°C，支持 P3C 每槽 2 项的 `nozzle_temperature` 数组）、左侧辅助风扇是否 ≥50%（大底面/薄壁防翘边）及 `slow_down_layer_time` 是否偏短（细立柱/飞檐防过热变疙瘩）
 - 误开 `raft_layers > 0`、墙顺序 `Outer/Inner`（圆弧悬垂拉直风险）、`auto_brim` 风险、对象级支撑 `Top Z distance` 与异质 0 间隙建议 / 同材质接触面稀疏检查、多色件槽位映射、`modifier_part` 修改器计数与 `different_settings_to_system` 状态
 - `--geometry`：纯标准库几何、底面积、高细比、悬垂面积、修改器 XY 覆盖率、底面 XY 间距检查
+- 自动识别三角面逐面涂色（`paint_color`）及原生支持已切片 **`.gcode.3mf`**（无需重切即可核验内嵌 G-code 耗时、克重、有效参数与高风险件 Layer 1 Brim）
 
 ### 2. 语义对比两个 `.3mf`（用户保存修改后复查）
 ```bash
@@ -61,10 +62,26 @@ python3 scripts/bambu_3mf.py patch "<in.3mf>" -o "<out.3mf>" \
   --infill crosshatch --support-plate-only --xy-hole 0.08 \
   --plate 1 --object 8 --brim outer_only --brim-width 5 --obj-set enable_support=0 \
   --spread-object-parts 8:1.65,1.15 --move-object 8:-22,0
+
+# 示例 4：一键异材 0 间隙支撑（自动展平本机耗材预设并补齐槽位 + Normal Snug + 3 层接触面 + 开擦料塔）
+python3 scripts/bambu_3mf.py patch "<in.3mf>" -o "<out.3mf>" \
+  --infill crosshatch --support-snug --support-interface-preset "Bambu PETG HF @BBL P3C"
 ```
 > **红线提醒**：脚本改完 `.3mf` 后**禁止**再调用 `BambuStudio --export-3mf`（会清空 `different_settings_to_system`）；提醒用户通过 **`File → Open Project`** 打开并附界面验真路径。
 
-### 5. 本机真实 `--datadir` 切片验真（仅限安装有 Bambu Studio 的本机）
+### 5. 从 STL 模板注入生成 `.3mf`（`build`）与 A/B 切片对比（`compare-slice`）
+```bash
+# 从 STL + 模板 .3mf 自动排盘贴床生成可切片项目
+python3 scripts/bambu_3mf.py build --template base_p3c.3mf \
+  --stl part_a.stl --stl part_b.stl:2 -o assembled.3mf --infill crosshatch
+
+# 多方案无头切片对比（输出耗时/克重/换料/冲刷/Brim 对比表）
+python3 scripts/bambu_3mf.py compare-slice "<in.3mf>" --plate 1 \
+  --variant "tree_single:--infill crosshatch --support-plate-only" \
+  --variant "snug_petg:--infill crosshatch --support-snug --support-interface-preset 'Bambu PETG HF @BBL P3C'"
+```
+
+### 6. 本机真实 `--datadir` 切片验真（仅限安装有 Bambu Studio 的本机）
 ```bash
 python3 scripts/bambu_3mf.py slice-check "<path/to/file.3mf>" --plate 1
 ```
